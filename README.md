@@ -5,7 +5,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `m365-copilot-region-unlock.user.js` | 解除 Copilot Chat 的区域限制，并补全左侧导航 |
-| `m365-copilot-model-memory.user.js` | 记住上次选的模型，不再每次回到「自动」 |
+| `m365-copilot-model-lock.user.js` | 锁定模型，刷新、新建聊天都不会回到「自动」 |
 
 ---
 
@@ -50,37 +50,64 @@
 
 ---
 
-## 2. 记住模型选择
+## 2. 锁定模型
 
-站点不记忆模型选择：每次刷新、每个新会话都回到「自动」。
-选择状态只存在于选择器组件内部，不落 localStorage / cookie，也不在 store 里。
-所以由脚本自己记、自己恢复。
+站点不记忆模型选择：刷新、新建聊天、换会话都会回到「自动」。
 
-做法：
+这个脚本 **不模拟任何点击**。它改的是数据层：
 
-1. 监听模型选择器按钮的 `aria-label`，用户一换模型就记进 localStorage。
-2. 每次加载后若当前不是上次那个，就程序化点开菜单、必要时展开 GPT 子菜单、选中对应项。
+- 「当前用哪个模型」放在服务端返回的 store 快照里
+  （`POST /_serverFn/<hash>`，正文不是 JSON，而是压缩过的键值表）。
+- 页面拿到这份数据之后才会渲染模型选择器。
 
-技术要点：
+所以脚本在 `document-start` 包住 `fetch`，在正文交给页面解析之前，
+把里面代表当前模型的 `defaultModelSelectionId` 换成你要的那个 id。
+界面第一次渲染出来就是你选的模型，没有闪烁，也不会有「先显示自动再被点回来」。
 
-- Fluent UI 菜单按钮不响应合成的 `dispatchEvent('click')`，但 React props 上挂着真实
-  `onClick`，直接调用即可。
-- GPT 分组是子菜单，需要再点一次分组项才会展开。
-- 按钮显示名是 `shortTitle`（「GPT-5.6 Sol 思考」），菜单项是 `menuItemTitle`
-  （「GPT-5.6 Sol 深度思考」），对不上，脚本会从 store 的 `modelSelectorMetadata` 做映射。
+### 载荷怎么改
 
-模型列表完全取自官方，脚本里没有任何写死的模型名：
+服务端把对象压成键值表，键名在 `k` 数组、值按顺序排在 `v` 数组：
+
+```json
+{"t":10,"p":{"k":["defaultModelSelectionId","availableModelSelectionOptions",...],
+             "v":[{"t":1,"s":"Magic"}, ...]}}
+```
+
+所以要按顺序定位 `defaultModelSelectionId` 对应的那一格再替换，不能简单字符串替换
+（`availableModelSelectionOptions` 里同样会出现 `Magic` / `Chat` 之类的字面量）。
+
+### 模型 id 从哪来
+
+脚本里没有任何写死的模型名。它记录的是「你当前实际选中的那个 id」：
 
 | 数据 | 来源 |
 | --- | --- |
 | 可选模型清单 | `modelSelectorMetadata.availableModelSelectionOptions`（服务端下发，逐项展平 `itemGroup`）|
-| 显示名 ↔ 菜单项名 | 同上的 `shortTitle` / `menuItemTitle` |
-| 实际可点的项 | DOM 里的 `[role="menuitemradio"]` |
+| 显示名 → id | 同上的 `shortTitle` / `menuItemTitle` 与 `id` |
+| 你在界面上选的 | 模型选择器按钮的 `aria-label`（去掉「，模型选择器」后缀）|
 
 官方新增、下线或改名模型都不需要改脚本。
 
-时序：进入页面后有偏好就恢复一次；没有偏好也立即转入正常记录；
-程序化恢复期间暂停记录，避免把中间态写进偏好。
+### 什么时候跟随你、什么时候不跟随
+
+这是两件事，必须分开：
+
+| 场景 | 有没有菜单点击 | 脚本行为 |
+| --- | --- | --- |
+| 你在菜单里点了另一个模型 | 有 | 跟随，把锁定目标换成新的 |
+| 你点了「新建聊天」 | 没有 | 不跟随，直接把你选的模型写回去 |
+| 整页刷新 | 没有 | 同上 |
+
+判据就是「有没有真的点过 `[role="menuitemradio"]`」。站点重置选择器不会产生这个事件，
+所以锁定目标不会被站点自己的重置冲掉——这也正是「一新建聊天就变回自动」的根因。
+
+跟随的时候还有两个细节：
+
+- 点完之后暂停改写几秒（`pickWindowMs`），让站点的改动先生效，不跟你抢。
+- 按钮文字要连续几次采样一致才认（`stableSamples`），避免把过渡态记下来。
+
+学完新目标后会同时改掉 store 里的默认值：载荷改写只影响「下一次」取到的数据，
+已经解析进 store 的旧默认值会在新建聊天时被重新读出来，把模型顶回旧的。
 
 ---
 
@@ -96,7 +123,7 @@
 
 - 区域脚本只在载荷显示受限时才介入，正常账号不受干扰
   （改 `OPTIONS.engageOnlyWhenRegionBlocked` 可强制）。
-- 模型脚本想清掉偏好用 `__CopilotModelMemory.clear()`。
+- 模型脚本默认沿用上次的锁定目标；想手动指定用下面调试入口里的 `lock()`。
 - 都有 `OPTIONS.debug` 开关，控制台会打印判定和动作。
 
 ## 调试入口
@@ -106,10 +133,11 @@
 __M365RegionUnlock.status    // { engaged, eligPatched, appsPatched, navPatched, payloadSeen, lastHook }
 __M365RegionUnlock.patchPayload(obj)   // 手动对某个对象跑一次修补
 
-// 模型
-__CopilotModelMemory.read()   // 当前记住的偏好
-__CopilotModelMemory.runtime  // { applying, restored, lastSeen, clicks }
-__CopilotModelMemory.clear()  // 清除偏好
+// 锁定模型
+__M365ModelLock.current()        // 当前锁定目标（没设过就返回从载荷里学到的）
+__M365ModelLock.lock('Reasoning')// 手动指定，刷新后生效
+__M365ModelLock.state            // { responses, tables, rewritten, locked, learned, error }
+__M365ModelLock.unlock()         // 清除锁定
 ```
 
 失效时按顺序排查：
@@ -117,4 +145,6 @@ __CopilotModelMemory.clear()  // 清除偏好
 1. `__M365RegionUnlock.status.lastHook` 应为 `tsr`、`payloadSeen` 大于 0；
    若为 `tsr-failed`，说明 `$_TSR` 这个入口变了。
 2. 资格字段是否还叫 `eligibility.isCopilotEnabledRegion` / `isCopilotEligible`。
-3. 模型脚本失效时，看选择器 `aria-label` 是否还是「xxx，模型选择器」。
+3. 锁定脚本失效时看 `__M365ModelLock.state.responses` / `tables` / `rewritten`：
+   `responses` 为 0 说明接口路径不再是 `/_serverFn/`，
+   `tables` 为 0 说明载荷里不再有 `defaultModelSelectionId` 这个键。
