@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         M365 Copilot 锁定模型
 // @namespace    https://github.com/Pacoshao/m365-copilot-patcher-next
-// @version      3.0.0
-// @description  让 Microsoft 365 Copilot 始终使用你指定的模型：在页面收到服务端数据时就改写掉，刷新、新建聊天、切换会话都不会回到「自动」
+// @version      4.0.0
+// @description  让 Microsoft 365 Copilot 始终使用你选定的模型：在页面收到服务端数据时就改写，刷新、新建聊天、切换会话都不会回到「自动」
 // @author       Pacoshao
 // @match        https://m365.cloud.microsoft/*
 // @match        https://copilot.cloud.microsoft/*
@@ -19,25 +19,30 @@
  * 页面拿到这份数据后才会渲染模型选择器，所以只要在数据到达页面之前
  * 把里面的 defaultModelSelectionId 换掉，界面一开始就是你选的模型。
  *
- * 为什么这样最稳
+ * 最重要的一条安全规则
  * ------------------------------------------------------------------
- * 新建聊天 / 切换会话 / 刷新，本质都是重新取一份 store 快照。
- * 之前「记住上次选择」的做法要等界面渲染完再点回去，慢一步就会闪现「自动」，
- * 而且站点自己重置时还会把偏好写脏。直接在数据层改写没有这些时序问题，
- * 也不会和用户抢点击。
+ * 只改写「本站载荷的可选项列表里确实存在」的 id。
+ * 如果官方下架了某个模型，旧 id 留在本地会让服务端界面找不到对应项，
+ * 结果是**整个模型选择器直接被隐藏**（不是报错，是静悄悄地不渲染）。
+ * 所以每次改写前都先用同一份载荷里的 availableModelSelectionOptions 校验，
+ * 不在列表里就放弃改写并清掉本地记录——宁可暂时不锁定，也不能把控件弄没。
  *
  * 载荷格式
  * ------------------------------------------------------------------
  * 服务端把对象压成键值表：
- *   {"t":10,"p":{"k":["defaultModelSelectionId","availableModelSelectionOptions",...],
- *                "v":[{"t":1,"s":"Magic"}, ...]}}
- * 也就是"键名在 k 数组里，值按顺序排在 v 数组里"。所以要按顺序把
- * defaultModelSelectionId 对应的那一格换掉，不能简单做字符串替换。
+ *   {"k":["defaultModelSelectionId","availableModelSelectionOptions",...],
+ *    "v":[{"t":1,"s":"Magic"}, {"t":9,"i":174,"a":[ ...可选项... ]}, ...]}
+ * 每个可选项又是一张同样的键值表：
+ *   {"k":["policyFailureBehavior","id","type","menuItemTitle",...],
+ *    "v":[{"t":1,"s":"disable"},{"t":1,"s":"Reasoning"},{"t":1,"s":"item"},
+ *         {"t":1,"s":"Think deeper"},...]}
+ * 也就是「键名在 k 数组里，值按顺序排在 v 数组里」。
+ * 所以要按位置取值，不能做字符串替换——可选项里同样会出现这些 id 字面量。
  *
  * 模型 id 从哪来
  * ------------------------------------------------------------------
- * 不写死任何模型名。脚本记录的是「用户当前实际选中的那个 id」，
- * 从同一份载荷的 availableModelSelectionOptions 里读，官方改版自动跟随。
+ * 不写死任何模型名。锁定目标是「你上一次在菜单里真正点过的那个选项」，
+ * 由菜单项的排位/标题映射回官方下发的 id，官方改版自动跟随。
  */
 
 (function () {
@@ -53,12 +58,14 @@
         // 只处理服务端数据接口
         urlRe: /\/_serverFn\//,
 
-        // 用户点完菜单项之后，暂停改写这么久，让站点自己的改动先生效，
-        // 我们在这段时间里把新选择学下来，不跟用户抢。
-        pickWindowMs: 6000,
+        // 载荷里代表「当前模型」的键
+        keyName: "defaultModelSelectionId",
 
-        // 显示名连续几次采样都一样，才认为用户真的换了（避免过渡态误判）
-        stableSamples: 3,
+        // 可选项对象的键名特征（用来找出本载荷支持哪些 id）
+        optionKeyPrefix: '"k":["policyFailureBehavior"',
+
+        // 键值表里字符串值的编码形式
+        valuePrefix: '{"t":1,"s":"',
 
         // 模型选择器按钮的 aria-label 特征（中英文都覆盖）
         selectorRe: /模型选择器|model selector/i,
@@ -66,11 +73,8 @@
         // 从 aria-label 里剥掉的后缀，剩下的就是显示名
         suffixRe: /[\u3001,\uFF0C]?\s*(模型选择器|model selector)\s*$/i,
 
-        // 载荷里代表「当前模型」的键
-        keyName: "defaultModelSelectionId",
-
-        // 键值表里字符串值的编码形式
-        valuePrefix: '{"t":1,"s":"',
+        // 用户点完菜单项之后，暂停改写这么久，让站点自己的改动先生效
+        pickWindowMs: 8000,
 
         debug: false
     };
@@ -79,17 +83,17 @@
     var TAG = "[Copilot锁定模型]";
 
     var state = {
-        responses: 0,     // 处理过的响应数
-        tables: 0,        // 命中键值表次数
-        rewritten: 0,     // 改写次数
-        learned: null,    // 从载荷里学到的当前模型 id
-        locked: null,     // 当前生效的锁定 id
+        responses: 0,      // 处理过的响应数
+        tables: 0,         // 命中键值表次数
+        rewritten: 0,      // 成功改写的格子数
+        optionIds: 0,      // 最近一次载荷里识别到的可选项数量
+        learned: null,     // 载荷里看到的站点默认值
+        locked: null,      // 当前生效的锁定 id
+        staleCleared: 0,   // 因为官方下线而被清掉的旧目标次数
         lastOriginal: null,
-        lastLabel: null,  // 上一次看到的显示名
-        pickAt: 0,        // 上一次「用户亲手点菜单项」的时间
-        bypassUntil: 0,   // 在这个时刻之前不改写载荷
-        stable: 0,        // 连续相同显示名的采样次数
-        error: null
+        pickAt: 0,         // 上一次「用户亲手点菜单项」的时间
+        bypassUntil: 0,    // 在这个时刻之前不改写载荷
+        lastError: null
     };
 
     function log() {
@@ -99,6 +103,10 @@
             a.unshift(TAG);
             console.log.apply(console, a);
         } catch (e) { /* ignore */ }
+    }
+
+    function norm(s) {
+        return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
     }
 
     /* ---------------------- 锁定目标存取 ---------------------- */
@@ -114,14 +122,18 @@
         try { W.localStorage.setItem(OPTIONS.storageKey, String(id)); } catch (e) { /* ignore */ }
     }
 
-    /* ---------------------- 载荷改写 ---------------------- */
+    function clearLock() {
+        state.locked = null;
+        try { W.localStorage.removeItem(OPTIONS.storageKey); } catch (e) { /* ignore */ }
+    }
+
+    /* ---------------------- 载荷取值 ---------------------- */
 
     // 在键值表里找到 defaultModelSelectionId，取它对应的值格子
     function findValueSpan(text, from) {
         var k = text.indexOf('"k":["' + OPTIONS.keyName + '"', from);
         if (k === -1) { return null; }
 
-        // 键所在的对象，其后一定跟着 "v":[ ... ]
         var v = text.indexOf('"v":[', k);
         if (v === -1) { return null; }
 
@@ -136,16 +148,76 @@
         return { start: a, end: e, current: text.slice(a, e) };
     }
 
+    // 这份载荷到底支持哪些模型 id。
+    // 每个可选项是 {"k":["policyFailureBehavior","id","type","menuItemTitle",...],
+    //              "v":[{"t":1,"s":"disable"},{"t":1,"s":"<id>"},{"t":1,"s":"item"},...]}
+    // 也就是 v 数组的第二个字符串就是 id。
+    function collectOptionIds(text) {
+        var ids = {};
+        var count = 0;
+        var idx = 0;
+
+        for (var guard = 0; guard < 512; guard++) {
+            var k = text.indexOf(OPTIONS.optionKeyPrefix, idx);
+            if (k === -1) { break; }
+
+            var v = text.indexOf('"v":[', k);
+            if (v === -1) { break; }
+
+            var first = text.indexOf(OPTIONS.valuePrefix, v);
+            if (first === -1) { break; }
+
+            var endOfFirst = text.indexOf('"', first + OPTIONS.valuePrefix.length);
+            if (endOfFirst === -1) { break; }
+
+            var second = text.indexOf(OPTIONS.valuePrefix, endOfFirst);
+            if (second === -1) { break; }
+
+            var a = second + OPTIONS.valuePrefix.length;
+            var e = text.indexOf('"', a);
+            if (e === -1) { break; }
+
+            var id = text.slice(a, e);
+            if (id) { ids[id] = true; count++; }
+            idx = e;
+        }
+
+        state.optionIds = count;
+        return ids;
+    }
+
+    /* ---------------------- 载荷改写 ---------------------- */
+
     function rewrite(text) {
         if (!text || text.indexOf(OPTIONS.keyName) === -1) { return text; }
 
-        // 用户刚换过模型：这段时间原样放行，让站点把用户的改动做完整，
-        // 否则脚本会立刻把用户的选择改回旧的锁定目标。
-        if (state.bypassUntil && Date.now() < state.bypassUntil) {
+        // 用户刚换过模型：这段时间原样放行，让站点把用户的改动做完整
+        if (state.bypassUntil && Date.now() < state.bypassUntil) { return text; }
+
+        var target = state.locked;
+
+        // 没有锁定目标就没必要动数据
+        if (!target) {
+            var probe = findValueSpan(text, 0);
+            if (probe) { state.learned = probe.current; state.lastOriginal = probe.current; }
             return text;
         }
 
-        var target = state.locked;
+        // 关键安全校验：目标 id 必须在这份载荷的可选项里
+        var valid = collectOptionIds(text);
+        if (!valid[target]) {
+            // 官方下架了这个模型（或者本地记录已经失效）。
+            // 继续写进去会让服务端界面找不到对应项，整个选择器被隐藏。
+            // 宁可放弃锁定，也要保住控件。
+            state.staleCleared++;
+            clearLock();
+            var any = null;
+            for (var key in valid) { if (Object.prototype.hasOwnProperty.call(valid, key)) { any = key; break; } }
+            log("锁定目标 " + target + " 已不在官方列表里，已放弃锁定");
+            if (any) { state.lastOriginal = any; }
+            return text;
+        }
+
         var out = "";
         var i = 0;
         var touches = 0;
@@ -158,14 +230,6 @@
             state.tables++;
             if (seen === null) { seen = span.current; }
 
-            // 没有指定目标时，先学会站点当前用的是哪个
-            if (!target) {
-                state.learned = span.current;
-                out += text.slice(i, span.end);
-                i = span.end;
-                continue;
-            }
-
             out += text.slice(i, span.start) + target;
             i = span.end;
             if (span.current !== target) { touches++; }
@@ -173,7 +237,10 @@
 
         out += text.slice(i);
 
-        if (seen !== null) { state.lastOriginal = seen; }
+        if (seen !== null) {
+            state.lastOriginal = seen;
+            state.learned = seen;
+        }
         if (touches) {
             state.rewritten += touches;
             log("已锁定模型：" + target + "（改写 " + touches + " 处）");
@@ -184,6 +251,8 @@
     /* ---------------------- 钩住响应 ---------------------- */
 
     function wrap(res) {
+        if (!res) { return res; }
+
         var url = "";
         try { url = res.url || ""; } catch (e) { /* ignore */ }
 
@@ -201,7 +270,7 @@
             try {
                 patched = rewrite(text);
             } catch (e) {
-                state.error = String(e);
+                state.lastError = String(e);
                 return res;
             }
             if (patched === text) { return res; }
@@ -216,7 +285,7 @@
                     headers: h
                 });
             } catch (e) {
-                state.error = String(e);
+                state.lastError = String(e);
                 return res;
             }
         }, function () { return res; });
@@ -226,7 +295,7 @@
         var orig = W.fetch;
         if (typeof orig !== "function" || orig.__m365Locked) { return; }
 
-        var wrapped = function (input, init) {
+        var wrapped = function () {
             var res = orig.apply(this, arguments);
             try {
                 return res.then(function (r) { return wrap(r); });
@@ -255,10 +324,9 @@
                         state.responses++;
                         var fixed = rewrite(text);
                         if (fixed === text) { return; }
-                        // 直接替换实例上的响应，避免二次请求
                         Object.defineProperty(xhr, "responseText", { configurable: true, get: function () { return fixed; } });
                         Object.defineProperty(xhr, "response", { configurable: true, get: function () { return fixed; } });
-                    } catch (e) { state.error = String(e); }
+                    } catch (e) { state.lastError = String(e); }
                 });
             } catch (e) { /* ignore */ }
             return origSend.apply(this, arguments);
@@ -267,31 +335,38 @@
         proto.send = patched;
     }
 
-    /* ---------------------- 学习用户的选择 ---------------------- */
+    /* ---------------------- 读取站点当前的可选项 ---------------------- */
 
-    // 站点把可选项（id + 显示名）放在 store 里，用户换模型时界面上的名字会变。
-    // 把「显示名」映射回「id」，记成新的锁定目标，脚本就跟着用户走，
-    // 而不是把用户按在旧模型上。
-    function readOptions() {
+    function getStore() {
         try {
             var router = W.__TSR_ROUTER__;
             if (!router || !router.state) { return null; }
             var matches = router.state.matches || [];
-            var store = null;
             for (var i = 0; i < matches.length; i++) {
                 var ctx = matches[i] && matches[i].context;
-                if (ctx && ctx.store && typeof ctx.store.getState === "function") { store = ctx.store; break; }
+                if (ctx && ctx.store && typeof ctx.store.getState === "function") { return ctx.store; }
             }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    // 返回 [{id, title, short}]，顺序与菜单里的顺序一致
+    function readOptions() {
+        try {
+            var store = getStore();
             if (!store) { return null; }
             var s = store.getState();
             var owners = ["bizchatAsAgentGpt", "bizchatAsAgentGptWebTab"];
+
             for (var j = 0; j < owners.length; j++) {
                 var holder = s[owners[j]];
                 var md = holder && holder.clientPreferences && holder.clientPreferences.modelSelectorMetadata;
                 if (!md) { continue; }
+
                 var raw = md.availableModelSelectionOptions;
                 if (typeof raw === "string") { raw = JSON.parse(raw); }
                 if (!Array.isArray(raw)) { continue; }
+
                 var flat = [];
                 (function walk(arr) {
                     for (var k = 0; k < arr.length; k++) {
@@ -302,119 +377,111 @@
                             flat.push({
                                 id: item.id,
                                 title: item.menuItemTitle || item.id,
-                                short: item.shortTitle || item.menuItemTitle || item.id
+                                short: item.shortTitle || null
                             });
                         }
                     }
                 })(raw);
+
                 if (flat.length) { return flat; }
             }
         } catch (e) { /* ignore */ }
         return null;
     }
 
-    function currentLabel() {
-        try {
-            var btns = document.querySelectorAll("button[aria-label]");
-            for (var i = 0; i < btns.length; i++) {
-                var al = btns[i].getAttribute("aria-label") || "";
-                if (!OPTIONS.selectorRe.test(al)) { continue; }
-                return String(al.replace(OPTIONS.suffixRe, "")).replace(/s+/g, " ").trim();
-            }
-        } catch (e) { /* ignore */ }
-        return null;
-    }
-
-    // 载荷改写只影响「下一次」取到的那份数据；已经解析进 store 的元数据还是旧值，
-    // 而新建聊天时选择器组件会重新从 store 里读默认值。
-    // 所以学到新目标后，要把 store 里的默认值一起改掉，否则会被旧值顶回来。
+    // 载荷改写只影响「下一次」取到的那份数据；已经解析进 store 的默认值还是旧值，
+    // 而选择器组件重新挂载时会再从 store 读默认值，把模型顶回去。
     function syncStoreDefault(id) {
         try {
-            var router = W.__TSR_ROUTER__;
-            if (!router || !router.state) { return false; }
-            var matches = router.state.matches || [];
-            var store = null;
-            for (var i = 0; i < matches.length; i++) {
-                var ctx = matches[i] && matches[i].context;
-                if (ctx && ctx.store && typeof ctx.store.getState === "function") { store = ctx.store; break; }
-            }
+            var store = getStore();
             if (!store || typeof store.setState !== "function") { return false; }
 
             var s = store.getState();
             var owners = ["bizchatAsAgentGpt", "bizchatAsAgentGptWebTab"];
             var patch = {};
+
             for (var j = 0; j < owners.length; j++) {
                 var holder = s[owners[j]];
                 var md = holder && holder.clientPreferences && holder.clientPreferences.modelSelectorMetadata;
                 if (!md) { continue; }
                 if (md.defaultModelSelectionId === id) { continue; }
+
                 var cp = JSON.parse(JSON.stringify(holder.clientPreferences));
                 cp.modelSelectorMetadata.defaultModelSelectionId = id;
+
                 var next = {};
-                for (var k in holder) { if (Object.prototype.hasOwnProperty.call(holder, k)) { next[k] = holder[k]; } }
+                for (var k in holder) {
+                    if (Object.prototype.hasOwnProperty.call(holder, k)) { next[k] = holder[k]; }
+                }
                 next.clientPreferences = cp;
                 patch[owners[j]] = next;
             }
+
             if (!Object.keys(patch).length) { return false; }
             store.setState(patch);
             return true;
-        } catch (e) { state.error = String(e); return false; }
+        } catch (e) { state.lastError = String(e); return false; }
     }
 
-    function labelToId(label, options) {
-        var t = String(label || "").trim();
-        if (!t || !options) { return null; }
+    /* ---------------------- 学习用户的选择 ---------------------- */
+
+    // 菜单项文本 = menuItemTitle + menuItemDescription，所以用前缀匹配标题。
+    // 现在的载荷里 shortTitle 可能为空，标题可能被本地化，
+    // 所以再做一层「按菜单顺序对位」的兜底。
+    function resolvePickedId(text, index, options) {
+        if (!options) { return null; }
+        var t = norm(text);
         var i;
+
         for (i = 0; i < options.length; i++) {
-            if (String(options[i].short).trim() === t) { return options[i].id; }
+            var title = norm(options[i].title);
+            if (title && t.indexOf(title) === 0) { return options[i].id; }
         }
         for (i = 0; i < options.length; i++) {
-            if (String(options[i].title).trim() === t) { return options[i].id; }
+            var short = norm(options[i].short);
+            if (short && t.indexOf(short) === 0) { return options[i].id; }
+        }
+        if (typeof index === "number" && index >= 0 && index < options.length) {
+            return options[index].id;
         }
         return null;
     }
 
-    // 用户在菜单里点了某个模型，才算换目标。
+    // 只有「用户在菜单里点了某个模型」才算换锁定目标。
     // 站点自己在新建聊天 / 重开会话时把选择器重置成「自动」，
-    // 那种变化没有菜单点击，不能跟着改，否则锁定目标会被冲掉。
+    // 那一步没有任何菜单点击，所以永远不会被误判。
     function listenPicks() {
         try {
             document.addEventListener("click", function (ev) {
                 var t = ev && ev.target;
                 if (!t || typeof t.closest !== "function") { return; }
-                if (!t.closest('[role="menuitemradio"]')) { return; }
+
+                var item = t.closest('[role="menuitemradio"]');
+                if (!item) { return; }
+
+                // 菜单关掉之前先把文本和位置取下来
+                var text = item.innerText || item.textContent || "";
+                var list = document.querySelectorAll('[role="menuitemradio"]');
+                var index = -1;
+                for (var i = 0; i < list.length; i++) {
+                    if (list[i] === item) { index = i; break; }
+                }
+
+                var id = resolvePickedId(text, index, readOptions());
+                if (!id) { return; }
+
                 state.pickAt = Date.now();
                 state.bypassUntil = state.pickAt + OPTIONS.pickWindowMs;
-                state.stable = 0;
-                state.lastLabel = null;
+
+                if (id === state.locked) { return; }
+
+                state.locked = id;
+                saveLock(id);
+                // store 里的旧默认值也要改，否则重新挂载时会被顶回去
+                syncStoreDefault(id);
+                log("锁定目标跟随用户换成了 " + norm(text).slice(0, 24) + "（" + id + "）");
             }, true);
         } catch (e) { /* ignore */ }
-    }
-
-    // 用户换模型时按钮文字要过一会儿才刷新，而且中间可能闪过过渡值，
-    // 所以要求连续几次采样都一样，才把新选择学成锁定目标。
-    function observeSelection() {
-        if (!state.pickAt) { return; }
-        if (Date.now() - state.pickAt > OPTIONS.pickWindowMs) { state.stable = 0; return; }
-
-        var label = currentLabel();
-        if (!label) { return; }
-
-        if (label === state.lastLabel) { state.stable++; } else { state.lastLabel = label; state.stable = 1; }
-        if (state.stable < OPTIONS.stableSamples) { return; }
-
-        var options = readOptions();
-        if (!options) { return; }
-
-        var id = labelToId(label, options);
-        if (!id) { return; }
-        if (id === state.locked) { return; }
-
-        state.locked = id;
-        saveLock(id);
-        // 把已经进到 store 的旧默认值也改掉，否则新建聊天又会被它顶回旧模型
-        syncStoreDefault(id);
-        log("锁定目标跟随用户换成了 " + label + "（" + id + "）");
     }
 
     /* ---------------------- 启动 ---------------------- */
@@ -424,14 +491,13 @@
         hookFetch();
         hookXhr();
         listenPicks();
-        try { setInterval(observeSelection, 400); } catch (e) { /* ignore */ }
 
         try {
             W.__M365ModelLock = {
-                version: "3.0.0",
+                version: "4.0.0",
                 options: OPTIONS,
                 state: state,
-                // 手动指定要锁定的模型 id（例如 Reasoning / Gpt_5_6_Reasoning / Chat / Magic）
+                // 手动指定要锁定的模型 id
                 lock: function (id) {
                     if (!id) { return null; }
                     state.locked = String(id);
@@ -440,11 +506,11 @@
                     return state.locked;
                 },
                 unlock: function () {
-                    state.locked = null;
-                    try { W.localStorage.removeItem(OPTIONS.storageKey); } catch (e) { /* ignore */ }
+                    clearLock();
                     return true;
                 },
-                current: function () { return state.locked || state.learned; }
+                current: function () { return state.locked || state.learned; },
+                options_now: function () { return readOptions(); }
             };
         } catch (e) { /* ignore */ }
 
