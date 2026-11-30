@@ -64,6 +64,17 @@
 把里面代表当前模型的 `defaultModelSelectionId` 换成你要的那个 id。
 界面第一次渲染出来就是你选的模型，没有闪烁，也不会有「先显示自动再被点回来」。
 
+### 最重要的一条：只改官方列表里确实存在的 id
+
+这条规则是踩坑换来的。2026-11 官方把模型收成 3 项（`Magic` / `Chat` / `Reasoning`），
+下线了 `Gpt_5_6_*` 那批。如果本地还记着已下架的 id，脚本把它写进载荷后，
+服务端界面找不到对应选项，结果是 **整个模型选择器直接被隐藏**——
+不报错、不降级，就是悄悄地不渲染。
+
+所以每次改写前都用同一份载荷里的 `availableModelSelectionOptions` 校验：
+目标 id 不在列表里就放弃改写、清掉本地记录，并在 `state.staleCleared` 记一次。
+宁可这次不锁定，也要保住控件。
+
 ### 载荷怎么改
 
 服务端把对象压成键值表，键名在 `k` 数组、值按顺序排在 `v` 数组：
@@ -73,24 +84,29 @@
              "v":[{"t":1,"s":"Magic"}, ...]}}
 ```
 
-所以要按顺序定位 `defaultModelSelectionId` 对应的那一格再替换，不能简单字符串替换
-（`availableModelSelectionOptions` 里同样会出现 `Magic` / `Chat` 之类的字面量）。
+每个可选项又是同样一张表：
+
+```json
+{"k":["policyFailureBehavior","id","type","menuItemTitle","menuItemDescription","sectionNumber"],
+ "v":[{"t":1,"s":"disable"},{"t":1,"s":"Reasoning"},{"t":1,"s":"item"},
+      {"t":1,"s":"Think deeper"},{"t":1,"s":"Think longer for better answers"},{"t":0,"s":1}]}
+```
+
+所以要按位置取值，不能字符串替换——可选项里同样出现这些 id 字面量。
 
 ### 模型 id 从哪来
 
-脚本里没有任何写死的模型名。它记录的是「你当前实际选中的那个 id」：
+脚本里没有任何写死的模型名：
 
 | 数据 | 来源 |
 | --- | --- |
-| 可选模型清单 | `modelSelectorMetadata.availableModelSelectionOptions`（服务端下发，逐项展平 `itemGroup`）|
-| 显示名 → id | 同上的 `shortTitle` / `menuItemTitle` 与 `id` |
-| 你在界面上选的 | 模型选择器按钮的 `aria-label`（去掉「，模型选择器」后缀）|
+| 可选模型清单 | `modelSelectorMetadata.availableModelSelectionOptions`（逐项展平 `itemGroup`）|
+| 菜单项 → id | 菜单项文本前缀匹配 `menuItemTitle`；对不上时按菜单顺序对位 |
+| 锁定目标的合法性 | 同一份载荷里的可选项 id 集合 |
 
 官方新增、下线或改名模型都不需要改脚本。
 
 ### 什么时候跟随你、什么时候不跟随
-
-这是两件事，必须分开：
 
 | 场景 | 有没有菜单点击 | 脚本行为 |
 | --- | --- | --- |
@@ -101,13 +117,10 @@
 判据就是「有没有真的点过 `[role="menuitemradio"]`」。站点重置选择器不会产生这个事件，
 所以锁定目标不会被站点自己的重置冲掉——这也正是「一新建聊天就变回自动」的根因。
 
-跟随的时候还有两个细节：
-
-- 点完之后暂停改写几秒（`pickWindowMs`），让站点的改动先生效，不跟你抢。
-- 按钮文字要连续几次采样一致才认（`stableSamples`），避免把过渡态记下来。
+点完之后暂停改写几秒（`pickWindowMs`），让站点的改动先生效，不跟你抢。
 
 学完新目标后会同时改掉 store 里的默认值：载荷改写只影响「下一次」取到的数据，
-已经解析进 store 的旧默认值会在新建聊天时被重新读出来，把模型顶回旧的。
+已经解析进 store 的旧默认值会在选择器重新挂载时被读出来，把模型顶回旧的。
 
 ---
 
@@ -136,7 +149,7 @@ __M365RegionUnlock.patchPayload(obj)   // 手动对某个对象跑一次修补
 // 锁定模型
 __M365ModelLock.current()        // 当前锁定目标（没设过就返回从载荷里学到的）
 __M365ModelLock.lock('Reasoning')// 手动指定，刷新后生效
-__M365ModelLock.state            // { responses, tables, rewritten, locked, learned, error }
+__M365ModelLock.state            // { responses, tables, rewritten, optionIds, locked, staleCleared, lastError }
 __M365ModelLock.unlock()         // 清除锁定
 ```
 
@@ -148,3 +161,6 @@ __M365ModelLock.unlock()         // 清除锁定
 3. 锁定脚本失效时看 `__M365ModelLock.state.responses` / `tables` / `rewritten`：
    `responses` 为 0 说明接口路径不再是 `/_serverFn/`，
    `tables` 为 0 说明载荷里不再有 `defaultModelSelectionId` 这个键。
+4. 模型选择器整个消失时看 `__M365ModelLock.state.staleCleared`：
+   大于 0 说明本地记的模型已经被官方下架、脚本主动放弃了锁定。
+   这时 `localStorage` 里的记录会被清掉，刷新即恢复控件。
