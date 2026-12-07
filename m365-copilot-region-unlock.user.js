@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M365 Copilot 区域限制解除
 // @namespace    https://github.com/Pacoshao/m365_copilot_patcher
-// @version      4.0.0
+// @version      5.0.0
 // @description  解除 Microsoft 365 Copilot 的区域限制，让聊天界面在受限地区可用（含左侧导航补全）
 // @author       Pacoshao
 // @match        https://m365.cloud.microsoft/*
@@ -14,21 +14,26 @@
 /*
  * 原理
  * ==================================================================
- * 区域受限时，站点会在 hydration 阶段由路由守卫抛 307，整页跳去搜索页
- * /search。守卫读取的是 SSR 内联下发的 streamed 路由载荷：
+ * 区域受限时，站点不会给你聊天界面，而是停在 /chat/blocked，页面上写着
+ * 「Copilot Chat 在你所在的区域不可用」。这个判断完全发生在客户端：
+ * 服务端照常返回 200 和完整页面，是前端读完资格数据后自己把门关上的。
  *
- *   <script>self.$_TSR = {...}</script>
- *   <script>$_TSR.router = ($R => ($R[0] = {manifest, matches, dehydratedData}))(...)</script>
+ * 资格数据放在 SSR 内联的 hydration 载荷里：
  *
- * 载荷里就带着判断所需的全部数据（实测）：
- *   x.eligibility.isCopilotEnabledRegion   区域是否开放
- *   x.eligibility.isCopilotEligible        账号是否具备资格
- *   x.appsConfig.isChatEligible            聊天入口开关
- *   x.coreAppsContent                      左侧导航条目（受限时只有 Search / Plugins）
+ *   <script>window.__staticRouterHydrationData = JSON.parse("...")</script>
  *
- * 所以在 document-start 把 window.$_TSR 改成访问器，等站点给 router 赋值
- * 的那一刻深挖整棵载荷，就地改写上述字段并补全导航条目。守卫拿到的
- * 已经是放行后的数据，跳转不会发生；导航也能一次渲染正确。
+ * 载荷里带着判断所需的全部数据（实测）：
+ *   eligibility.isCopilotEnabledRegion   区域是否开放   false
+ *   eligibility.isCopilotEligible        账号是否具备资格 false
+ *   appsConfig.isChatEligible            聊天入口开关
+ *   coreAppsContent                      左侧导航条目（受限时只有 Search / Plugins）
+ *
+ * 所以在 document-start 把 window.__staticRouterHydrationData 改成访问器，
+ * 等站点赋值的那一刻深挖整棵载荷，就地改写上述字段并补全导航条目。
+ * 前端读到的已经是放行后的数据，blocked 页不会出现，导航也能一次渲染正确。
+ *
+ * 载荷载体换过几次（更早是 TanStack 的 self.$_TSR），所以这里记录一下：
+ * 认准「谁带着 eligibility 谁就是载体」，换载体时改 installHook 一处即可。
  * ==================================================================
  */
 
@@ -48,11 +53,13 @@
             "isLibraryEligible",
             "isProjectsEligible",
             "isConversationsEnabled",
-            "isAgentsEnabled"
+            "isAgentsEnabled",
+            "isTasksEligible",
+            "isNavProjectsSectionEnabled"
         ],
 
         // 载荷深挖最大深度
-        graphMaxDepth: 8,
+        graphMaxDepth: 14,
 
         // 需要补全的左侧导航项。
         // 站点渲染规则：label 只有 1 个字符时，它把 id 当 key 去查自己的
@@ -78,13 +85,14 @@
 
     var TAG = "[M365区域解锁]";
     var state = {
-        engaged: false,
+        engaged: false,      // 是否判定为受限并开始修补
         eligPatched: 0,
         appsPatched: 0,
         navPatched: 0,
         payloadSeen: 0,
         locale: null,
-        lastHook: null
+        lastHook: null,
+        lastError: null
     };
 
     var ELIG_PATCH = {
@@ -139,25 +147,33 @@
     function patchNav(list) {
         if (!Array.isArray(list)) { return false; }
         var have = {};
+        var maxPos = -1;
         for (var i = 0; i < list.length; i++) {
             var it = list[i];
-            if (it && it.id) { have[it.id] = true; }
+            if (!it) { continue; }
+            if (it.id) { have[it.id] = true; }
+            if (typeof it.position === "number" && it.position > maxPos) { maxPos = it.position; }
         }
+
         var zh = isZh();
         var added = [];
         for (var j = 0; j < OPTIONS.navItems.length; j++) {
             var def = OPTIONS.navItems[j];
             if (have[def.id]) { continue; }
+            maxPos++;
             added.push({
                 id: def.id,
                 label: (zh && def.labelZh) ? def.labelZh : def.label,
                 path: def.path,
                 iconSrc: OPTIONS.iconBase + def.icon,
                 selectedIconSrc: OPTIONS.iconBase + def.iconFilled,
-                coloredSelectedIcon: false
+                coloredSelectedIcon: false,
+                position: maxPos
             });
         }
         if (!added.length) { return false; }
+
+        // 补在最前面，顺序与官方一致：新建聊天 → 库 → 工作区 → 智能体
         for (var k = added.length - 1; k >= 0; k--) { list.unshift(added[k]); }
         state.navPatched += added.length;
         log("已补全导航：" + added.map(function (x) { return x.label; }).join("、"));
@@ -210,38 +226,29 @@
 
     /* ---------------------- 唯一钩子 ---------------------- */
 
+    // 站点用一句内联脚本给这个全局赋值：
+    //   window.__staticRouterHydrationData = JSON.parse("...")
+    // 改成访问器就能在赋值那一刻拦到，改写完再原样交回去。
     function installHook() {
         try {
             var real;
-            Object.defineProperty(W, "$_TSR", {
+            Object.defineProperty(W, "__staticRouterHydrationData", {
                 configurable: true,
                 enumerable: true,
                 get: function () { return real; },
                 set: function (v) {
                     state.payloadSeen++;
                     try {
-                        real = new Proxy(v, {
-                            set: function (target, key, value) {
-                                if (key === "router") {
-                                    try {
-                                        var n = patchGraph(value);
-                                        if (n) {
-                                            console.info(TAG, "已解除区域限制（载荷修补 " + n + " 处）");
-                                        }
-                                    } catch (e) { /* ignore */ }
-                                }
-                                target[key] = value;
-                                return true;
-                            }
-                        });
-                    } catch (e) {
-                        real = v;
-                    }
+                        var n = patchGraph(v);
+                        if (n) { console.info(TAG, "已解除区域限制（载荷修补 " + n + " 处）"); }
+                    } catch (e) { state.lastError = String(e); }
+                    real = v;
                 }
             });
-            state.lastHook = "tsr";
+            state.lastHook = "hydration";
         } catch (e) {
-            state.lastHook = "tsr-failed";
+            state.lastHook = "hydration-failed";
+            state.lastError = String(e);
         }
     }
 
@@ -249,7 +256,7 @@
 
     try {
         W.__M365RegionUnlock = {
-            version: "4.0.0",
+            version: "5.0.0",
             options: OPTIONS,
             status: state,
             patchPayload: function (o) { return patchGraph(o); }
