@@ -7,20 +7,24 @@
 | `m365-copilot-region-unlock.user.js` | 解除 Copilot Chat 的区域限制，并补全左侧导航 |
 | `m365-copilot-model-lock.user.js` | 锁定模型，刷新、新建聊天都不会回到「自动」 |
 
+> 两个脚本都需要能正常访问 Microsoft 服务（受限地区请自备代理）。
+> 脚本只处理前端门槛，不代理任何流量。
+
 ---
 
 ## 1. 区域限制解除
 
-区域受限时，站点会在 hydration 阶段由 TanStack 路由守卫抛 307，整页跳去搜索页 `/search`。
-守卫读取的是 SSR 内联下发的 streamed 路由载荷：
+区域受限时，站点停在 `/chat/blocked`，页面上写着「Copilot Chat 在你所在的区域不可用」。
+这个判断完全发生在客户端：服务端照常返回 200 和整份页面，是前端读完资格数据后自己关的门。
+
+资格数据放在 SSR 内联的 hydration 载荷里：
 
 ```html
-<script>self.$_TSR = {...}</script>
-<script>$_TSR.router = ($R => ($R[0] = {manifest, matches, dehydratedData}))(...)</script>
+<script>window.__staticRouterHydrationData = JSON.parse("...")</script>
 ```
 
-载荷里带着判断所需的全部数据，因此脚本只在 `document-start` 做一件事：
-把 `window.$_TSR` 改成访问器，等站点给 `router` 赋值的那一刻深挖整棵载荷，就地改写。
+所以脚本只在 `document-start` 做一件事：把这个全局改成访问器，
+等站点赋值的那一刻深挖整棵载荷，就地改写下列字段。
 
 | 字段 | 受限时 | 改为 |
 | --- | --- | --- |
@@ -29,7 +33,19 @@
 | `appsConfig.isChatEligible` 等 | `false` | `true` |
 | `coreAppsContent` | 只有 `Search` / `Plugins` | 补上缺失的导航项 |
 
-守卫拿到的已经是放行后的数据，跳转不会发生；导航也在首屏一次渲染正确。
+前端读到的已经是放行后的数据，blocked 页不会出现，导航也能首屏一次渲染正确。
+
+### 载体换过几次
+
+这个载荷的挂载点历史上变过，这一点值得记下来：
+
+| 时间 | 载体 |
+| --- | --- |
+| 较早 | TanStack 的 `self.$_TSR` + `$_TSR.router` |
+| 现在 | React Router 的 `window.__staticRouterHydrationData` |
+
+排查时认准「谁带着 `eligibility` 谁就是载体」；换载体时只改 `installHook()` 一处即可。
+`__M365RegionUnlock.status.lastHook` 会告诉你当前挂的是哪个（现在应为 `hydration`）。
 
 ### 左侧导航
 
@@ -45,7 +61,8 @@
 
 ### 实测
 
-- 在真实受限账号上稳定停在 `/home`，输入框可用，能正常收发消息。
+- 在真实受限账号上停在 `/home`，导航五项齐全，能正常收发消息。
+- 站内跳转（库、工作区）之后再整页刷新，导航依然完整。
 - 区域限制纯粹是前端门槛，服务端不拦截。
 
 ---
@@ -57,42 +74,28 @@
 这个脚本 **不模拟任何点击**。它改的是数据层：
 
 - 「当前用哪个模型」放在服务端返回的 store 快照里
-  （`POST /_serverFn/<hash>`，正文不是 JSON，而是压缩过的键值表）。
+  （现在是 `GET /resources/app-shell-action`，正文是普通 JSON）。
 - 页面拿到这份数据之后才会渲染模型选择器。
 
 所以脚本在 `document-start` 包住 `fetch`，在正文交给页面解析之前，
 把里面代表当前模型的 `defaultModelSelectionId` 换成你要的那个 id。
-界面第一次渲染出来就是你选的模型，没有闪烁，也不会有「先显示自动再被点回来」。
+界面第一次渲染出来就是你选的模型，没有闪烁，也不会「先显示自动再被点回来」。
+
+### 同一份载荷里有 6 份拷贝
+
+这是踩坑换来的：模型元数据在一份响应里平均出现 6 次，
+但 UI 到底读哪一份并不固定。只改第一份会出现「数据改了、按钮没变」，
+所以脚本会把所有副本一起改写（`state.patched` 会显示实际改了几处）。
 
 ### 最重要的一条：只改官方列表里确实存在的 id
 
-这条规则是踩坑换来的。2026-11 官方把模型收成 3 项（`Magic` / `Chat` / `Reasoning`），
-下线了 `Gpt_5_6_*` 那批。如果本地还记着已下架的 id，脚本把它写进载荷后，
-服务端界面找不到对应选项，结果是 **整个模型选择器直接被隐藏**——
-不报错、不降级，就是悄悄地不渲染。
+2026-11 官方把模型收成 3 项（`Magic` / `Chat` / `Reasoning`），下线了 `Gpt_5_6_*` 那批。
+如果本地还记着已下架的 id，脚本把它写进载荷后，前端找不到对应选项，
+结果是 **整个模型选择器直接被隐藏**——不报错、不降级，就是悄悄地不渲染。
 
 所以每次改写前都用同一份载荷里的 `availableModelSelectionOptions` 校验：
 目标 id 不在列表里就放弃改写、清掉本地记录，并在 `state.staleCleared` 记一次。
 宁可这次不锁定，也要保住控件。
-
-### 载荷怎么改
-
-服务端把对象压成键值表，键名在 `k` 数组、值按顺序排在 `v` 数组：
-
-```json
-{"t":10,"p":{"k":["defaultModelSelectionId","availableModelSelectionOptions",...],
-             "v":[{"t":1,"s":"Magic"}, ...]}}
-```
-
-每个可选项又是同样一张表：
-
-```json
-{"k":["policyFailureBehavior","id","type","menuItemTitle","menuItemDescription","sectionNumber"],
- "v":[{"t":1,"s":"disable"},{"t":1,"s":"Reasoning"},{"t":1,"s":"item"},
-      {"t":1,"s":"Think deeper"},{"t":1,"s":"Think longer for better answers"},{"t":0,"s":1}]}
-```
-
-所以要按位置取值，不能字符串替换——可选项里同样出现这些 id 字面量。
 
 ### 模型 id 从哪来
 
@@ -100,7 +103,7 @@
 
 | 数据 | 来源 |
 | --- | --- |
-| 可选模型清单 | `modelSelectorMetadata.availableModelSelectionOptions`（逐项展平 `itemGroup`）|
+| 可选模型清单 | `availableModelSelectionOptions`（逐项展平 `itemGroup`）|
 | 菜单项 → id | 菜单项文本前缀匹配 `menuItemTitle`；对不上时按菜单顺序对位 |
 | 锁定目标的合法性 | 同一份载荷里的可选项 id 集合 |
 
@@ -118,9 +121,7 @@
 所以锁定目标不会被站点自己的重置冲掉——这也正是「一新建聊天就变回自动」的根因。
 
 点完之后暂停改写几秒（`pickWindowMs`），让站点的改动先生效，不跟你抢。
-
-学完新目标后会同时改掉 store 里的默认值：载荷改写只影响「下一次」取到的数据，
-已经解析进 store 的旧默认值会在选择器重新挂载时被读出来，把模型顶回旧的。
+学完新目标后会同步改掉内存里已解析的副本，否则站内跳转会重新挂载并读到旧值。
 
 ---
 
@@ -147,20 +148,20 @@ __M365RegionUnlock.status    // { engaged, eligPatched, appsPatched, navPatched,
 __M365RegionUnlock.patchPayload(obj)   // 手动对某个对象跑一次修补
 
 // 锁定模型
-__M365ModelLock.current()        // 当前锁定目标（没设过就返回从载荷里学到的）
+__M365ModelLock.current()        // 当前锁定目标
 __M365ModelLock.lock('Reasoning')// 手动指定，刷新后生效
-__M365ModelLock.state            // { responses, tables, rewritten, optionIds, locked, staleCleared, lastError }
+__M365ModelLock.state            // { responses, patched, optionIds, locked, staleCleared, lastError }
 __M365ModelLock.unlock()         // 清除锁定
 ```
 
 失效时按顺序排查：
 
-1. `__M365RegionUnlock.status.lastHook` 应为 `tsr`、`payloadSeen` 大于 0；
-   若为 `tsr-failed`，说明 `$_TSR` 这个入口变了。
+1. `__M365RegionUnlock.status.lastHook` 应为 `hydration`、`payloadSeen` 大于 0；
+   若是 `hydration-failed`，说明这个全局已经不被站点了，去找新的载体。
 2. 资格字段是否还叫 `eligibility.isCopilotEnabledRegion` / `isCopilotEligible`。
-3. 锁定脚本失效时看 `__M365ModelLock.state.responses` / `tables` / `rewritten`：
-   `responses` 为 0 说明接口路径不再是 `/_serverFn/`，
-   `tables` 为 0 说明载荷里不再有 `defaultModelSelectionId` 这个键。
-4. 模型选择器整个消失时看 `__M365ModelLock.state.staleCleared`：
-   大于 0 说明本地记的模型已经被官方下架、脚本主动放弃了锁定。
+3. 锁定脚本失效时看 `__M365ModelLock.state.responses` / `patched`：
+   `responses` 为 0 说明接口路径不再是 `app-shell-action`，
+   `patched` 为 0 说明载荷里不再有 `defaultModelSelectionId`。
+4. 模型选择器整个消失时看 `state.staleCleared`：
+   大于 0 说明本地记的模型已被官方下架、脚本主动放弃了锁定，
    这时 `localStorage` 里的记录会被清掉，刷新即恢复控件。
