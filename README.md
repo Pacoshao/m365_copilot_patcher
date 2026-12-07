@@ -1,13 +1,14 @@
 # M365 Copilot 增强脚本
 
-两个独立的油猴脚本：
+三个独立的油猴脚本：
 
 | 文件 | 作用 |
 | --- | --- |
 | `m365-copilot-region-unlock.user.js` | 解除 Copilot Chat 的区域限制，并补全左侧导航 |
 | `m365-copilot-model-lock.user.js` | 锁定模型，刷新、新建聊天都不会回到「自动」 |
+| `m365-copilot-math-fallback.user.js` | 站点公式渲染坏掉时的临时兜底 |
 
-> 两个脚本都需要能正常访问 Microsoft 服务（受限地区请自备代理）。
+> 都需要能正常访问 Microsoft 服务（受限地区请自备代理）。
 > 脚本只处理前端门槛，不代理任何流量。
 
 ---
@@ -125,13 +126,58 @@
 
 ---
 
+## 3. 公式渲染兜底
+
+**这是临时脚本，官方修好后直接卸载即可。**
+
+2026-12 站点发布后，它自己的 KaTeX 懒加载坏了。代码里写着要加载：
+
+```js
+Promise.all([n.e(170628), n.e(933828), n.e(733270), n.e(879400), n.e(272049)])
+```
+
+但发布出去的 chunk 映射表（`globalThis.__m365ChunkFiles_aab981e2`）里只有 18 项，
+上面这些 id 全都不在，于是请求 URL 被拼成 `170628.undefined.chunk.js`，全部 404：
+
+```
+Loading chunk 170628 failed after 5 retries.
+```
+
+结果是回复里的公式停在 LaTeX 源码状态：
+
+```html
+<pre><code class="language-math">A = \pi r^2</code></pre>
+```
+
+这是**官方的构建问题**，与区域解锁和模型锁定都无关——卸掉那两个脚本、用干净页面打开，
+公式一样不渲染。
+
+### 这个脚本做什么
+
+从 CDN 载入 KaTeX（jsDelivr → unpkg → cdnjs 依次回退），
+把页面里的 `code.language-math` 渲染成公式，源码块隐藏。
+
+- 用 `MutationObserver` 盯着 DOM，流式输出过程中新出现的公式也会被渲染。
+- 块级公式（在 `<pre>` 里）按 `displayMode` 排版，行内公式按行内排版。
+- 官方修好后，页面里不会再出现 `code.language-math` 源码块，脚本自动什么都不做。
+
+### 两个实现细节
+
+**去重按「紧邻的下一个兄弟节点」判断，不按容器。** 同一个容器里常常有好几个公式块，
+按容器整体判断会把别人的公式算成自己的，导致漏渲染或重复渲染。
+
+**标记了已渲染但公式不见了时会重画。** React 重渲染可能拆散节点对，
+只认标记不管实际节点会对空白区域摆烂。
+
+---
+
 ## 安装
 
 1. 安装 Tampermonkey（篡改猴）或 Violentmonkey（暴力猴）。
 2. 新建脚本，把对应 `.user.js` 的内容整个粘贴进去保存。
 3. 打开 <https://m365.cloud.microsoft/> 或 <https://copilot.cloud.microsoft/> 并登录，刷新一次。
 
-两个脚本可同时安装，`@match` 相同但职责不同。
+三个脚本可同时安装，`@match` 相同但职责不同。
 
 ## 注意事项
 
@@ -152,6 +198,12 @@ __M365ModelLock.current()        // 当前锁定目标
 __M365ModelLock.lock('Reasoning')// 手动指定，刷新后生效
 __M365ModelLock.state            // { responses, patched, optionIds, locked, staleCleared, lastError }
 __M365ModelLock.unlock()         // 清除锁定
+
+// 公式兜底
+__M365MathFallback.state          // { katexReady, base, cssOk, rendered, failed, scans, lastError }
+__M365MathFallback.scan()         // 立刻扫一次
+__M365MathFallback.disable()      // 关掉（官方修好后用这个先试）
+__M365MathFallback.clear()        // 移除本脚本插入的公式，恢复源码显示
 ```
 
 失效时按顺序排查：
@@ -165,3 +217,6 @@ __M365ModelLock.unlock()         // 清除锁定
 4. 模型选择器整个消失时看 `state.staleCleared`：
    大于 0 说明本地记的模型已被官方下架、脚本主动放弃了锁定，
    这时 `localStorage` 里的记录会被清掉，刷新即恢复控件。
+5. 公式兜底失效时看 `__M365MathFallback.state`：
+   `katexReady` 为 false 说明三个 CDN 都不通；`rendered` 不再增长说明
+   站点的源码块结构变了（不再是 `code.language-math`）。
