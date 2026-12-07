@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M365 Copilot 锁定模型
-// @namespace    https://github.com/Pacoshao/m365-copilot-patcher-next
-// @version      4.0.0
+// @namespace    https://github.com/Pacoshao/m365_copilot-patcher-next
+// @version      5.0.0
 // @description  让 Microsoft 365 Copilot 始终使用你选定的模型：在页面收到服务端数据时就改写，刷新、新建聊天、切换会话都不会回到「自动」
 // @author       Pacoshao
 // @match        https://m365.cloud.microsoft/*
@@ -14,35 +14,22 @@
 /*
  * 这个脚本不模拟任何点击
  * ------------------------------------------------------------------
- * 站点把「当前模型」放在服务端流式返回的 store 快照里
- * （POST /_serverFn/<hash>，正文是压缩过的表格流，不是 JSON）。
- * 页面拿到这份数据后才会渲染模型选择器，所以只要在数据到达页面之前
- * 把里面的 defaultModelSelectionId 换掉，界面一开始就是你选的模型。
+ * 站点把「当前模型」放在服务端返回的 store 快照里。页面拿到这份数据后
+ * 才会渲染模型选择器，所以只要在数据交给页面之前把 defaultModelSelectionId
+ * 换掉，界面一开始就是你选的模型。
+ *
+ * 数据来源换过几次（更早是 /_serverFn/ 的压缩表），现在是：
+ *   GET/POST /resources/app-shell-action?redirfrom=...
+ * 正文就是普通 JSON，里面带：
+ *   { "defaultModelSelectionId": "Magic",
+ *     "availableModelSelectionOptions": [ {"id":"Magic","menuItemTitle":"自动",...}, ... ] }
  *
  * 最重要的一条安全规则
  * ------------------------------------------------------------------
- * 只改写「本站载荷的可选项列表里确实存在」的 id。
- * 如果官方下架了某个模型，旧 id 留在本地会让服务端界面找不到对应项，
- * 结果是**整个模型选择器直接被隐藏**（不是报错，是静悄悄地不渲染）。
- * 所以每次改写前都先用同一份载荷里的 availableModelSelectionOptions 校验，
- * 不在列表里就放弃改写并清掉本地记录——宁可暂时不锁定，也不能把控件弄没。
- *
- * 载荷格式
- * ------------------------------------------------------------------
- * 服务端把对象压成键值表：
- *   {"k":["defaultModelSelectionId","availableModelSelectionOptions",...],
- *    "v":[{"t":1,"s":"Magic"}, {"t":9,"i":174,"a":[ ...可选项... ]}, ...]}
- * 每个可选项又是一张同样的键值表：
- *   {"k":["policyFailureBehavior","id","type","menuItemTitle",...],
- *    "v":[{"t":1,"s":"disable"},{"t":1,"s":"Reasoning"},{"t":1,"s":"item"},
- *         {"t":1,"s":"Think deeper"},...]}
- * 也就是「键名在 k 数组里，值按顺序排在 v 数组里」。
- * 所以要按位置取值，不能做字符串替换——可选项里同样会出现这些 id 字面量。
- *
- * 模型 id 从哪来
- * ------------------------------------------------------------------
- * 不写死任何模型名。锁定目标是「你上一次在菜单里真正点过的那个选项」，
- * 由菜单项的排位/标题映射回官方下发的 id，官方改版自动跟随。
+ * 只改写「这份载荷的可选项列表里确实存在」的 id。
+ * 如果官方下架了某个模型，旧 id 留在本地会让前端找不到对应项，
+ * 结果是**整个模型选择器直接被隐藏**——不报错，就是静悄悄地不渲染。
+ * 所以每次改写前都先校验，不在列表里就放弃改写并清掉本地记录。
  */
 
 (function () {
@@ -55,17 +42,12 @@
         // 记住的模型 id 存这里
         storageKey: "m365CopilotModelLock:v1",
 
-        // 只处理服务端数据接口
-        urlRe: /\/_serverFn\//,
+        // 携带 store 快照的接口
+        urlRe: /app-shell-action/,
 
-        // 载荷里代表「当前模型」的键
+        // 载荷里的关键字段
         keyName: "defaultModelSelectionId",
-
-        // 可选项对象的键名特征（用来找出本载荷支持哪些 id）
-        optionKeyPrefix: '"k":["policyFailureBehavior"',
-
-        // 键值表里字符串值的编码形式
-        valuePrefix: '{"t":1,"s":"',
+        optionsKey: "availableModelSelectionOptions",
 
         // 模型选择器按钮的 aria-label 特征（中英文都覆盖）
         selectorRe: /模型选择器|model selector/i,
@@ -73,7 +55,7 @@
         // 从 aria-label 里剥掉的后缀，剩下的就是显示名
         suffixRe: /[\u3001,\uFF0C]?\s*(模型选择器|model selector)\s*$/i,
 
-        // 用户点完菜单项之后，暂停改写这么久，让站点自己的改动先生效
+        // 用户点完菜单项之后暂停改写这么久，让站点自己的改动先生效
         pickWindowMs: 8000,
 
         debug: false
@@ -84,15 +66,15 @@
 
     var state = {
         responses: 0,      // 处理过的响应数
-        tables: 0,         // 命中键值表次数
-        rewritten: 0,      // 成功改写的格子数
-        optionIds: 0,      // 最近一次载荷里识别到的可选项数量
+        patched: 0,        // 改写次数
+        optionIds: 0,      // 最近一份载荷里的可选项数量
         learned: null,     // 载荷里看到的站点默认值
         locked: null,      // 当前生效的锁定 id
         staleCleared: 0,   // 因为官方下线而被清掉的旧目标次数
         lastOriginal: null,
-        pickAt: 0,         // 上一次「用户亲手点菜单项」的时间
-        bypassUntil: 0,    // 在这个时刻之前不改写载荷
+        lastMeta: null,     // 最近一份载荷里的模型元数据（用于菜单映射）
+        pickAt: 0,
+        bypassUntil: 0,
         lastError: null
     };
 
@@ -127,125 +109,110 @@
         try { W.localStorage.removeItem(OPTIONS.storageKey); } catch (e) { /* ignore */ }
     }
 
-    /* ---------------------- 载荷取值 ---------------------- */
-
-    // 在键值表里找到 defaultModelSelectionId，取它对应的值格子
-    function findValueSpan(text, from) {
-        var k = text.indexOf('"k":["' + OPTIONS.keyName + '"', from);
-        if (k === -1) { return null; }
-
-        var v = text.indexOf('"v":[', k);
-        if (v === -1) { return null; }
-
-        // 第一个值就是 defaultModelSelectionId 的值（字符串编码）
-        var s = text.indexOf(OPTIONS.valuePrefix, v);
-        if (s === -1) { return null; }
-
-        var a = s + OPTIONS.valuePrefix.length;
-        var e = text.indexOf('"', a);
-        if (e === -1) { return null; }
-
-        return { start: a, end: e, current: text.slice(a, e) };
-    }
-
-    // 这份载荷到底支持哪些模型 id。
-    // 每个可选项是 {"k":["policyFailureBehavior","id","type","menuItemTitle",...],
-    //              "v":[{"t":1,"s":"disable"},{"t":1,"s":"<id>"},{"t":1,"s":"item"},...]}
-    // 也就是 v 数组的第二个字符串就是 id。
-    function collectOptionIds(text) {
-        var ids = {};
-        var count = 0;
-        var idx = 0;
-
-        for (var guard = 0; guard < 512; guard++) {
-            var k = text.indexOf(OPTIONS.optionKeyPrefix, idx);
-            if (k === -1) { break; }
-
-            var v = text.indexOf('"v":[', k);
-            if (v === -1) { break; }
-
-            var first = text.indexOf(OPTIONS.valuePrefix, v);
-            if (first === -1) { break; }
-
-            var endOfFirst = text.indexOf('"', first + OPTIONS.valuePrefix.length);
-            if (endOfFirst === -1) { break; }
-
-            var second = text.indexOf(OPTIONS.valuePrefix, endOfFirst);
-            if (second === -1) { break; }
-
-            var a = second + OPTIONS.valuePrefix.length;
-            var e = text.indexOf('"', a);
-            if (e === -1) { break; }
-
-            var id = text.slice(a, e);
-            if (id) { ids[id] = true; count++; }
-            idx = e;
-        }
-
-        state.optionIds = count;
-        return ids;
-    }
-
     /* ---------------------- 载荷改写 ---------------------- */
 
-    function rewrite(text) {
-        if (!text || text.indexOf(OPTIONS.keyName) === -1) { return text; }
+    // 在任意深度找出所有带「模型元数据」的对象。
+    // 同一份载荷里通常有多份拷贝（实测 6 份），UI 读的是哪一份并不固定，
+    // 所以必须全部改写，只改第一份会出现「数据改了但界面没变」。
+    function collectSelectorMetadata(root) {
+        var list = [];
+        var seen = new WeakSet();
 
-        // 用户刚换过模型：这段时间原样放行，让站点把用户的改动做完整
-        if (state.bypassUntil && Date.now() < state.bypassUntil) { return text; }
+        function walk(o, depth) {
+            if (!o || typeof o !== "object" || depth > 16 || seen.has(o)) { return; }
+            seen.add(o);
 
+            if (typeof o[OPTIONS.keyName] === "string" && Array.isArray(o[OPTIONS.optionsKey])) {
+                list.push(o);
+                // 这一层内部不会有更深的同构对象，但继续走也无害
+            }
+
+            var keys;
+            try { keys = Object.keys(o); } catch (e) { return; }
+            for (var i = 0; i < keys.length; i++) {
+                var v;
+                try { v = o[keys[i]]; } catch (e) { continue; }
+                if (v && typeof v === "object") { walk(v, depth + 1); }
+            }
+        }
+
+        walk(root, 0);
+        return list;
+    }
+
+    // 展平可选项（可能带 itemGroup 分组），返回 id 集合与 id→标题
+    function flattenOptions(list) {
+        var ids = {};
+        var titles = {};
+        var count = 0;
+
+        (function walk(arr) {
+            for (var i = 0; i < arr.length; i++) {
+                var it = arr[i];
+                if (!it) { continue; }
+                if (Array.isArray(it.itemGroup)) { walk(it.itemGroup); continue; }
+                if (!it.id) { continue; }
+                ids[it.id] = true;
+                titles[it.id] = it.menuItemTitle || it.shortTitle || it.id;
+                count++;
+            }
+        })(list);
+
+        state.optionIds = count;
+        return { ids: ids, titles: titles };
+    }
+
+    function patchPayload(meta) {
         var target = state.locked;
 
-        // 没有锁定目标就没必要动数据
+        var flat = flattenOptions(meta[OPTIONS.optionsKey]);
+        state.lastOriginal = meta[OPTIONS.keyName];
+        // 菜单点击时要用这份可选项把标题映射回 id，留一份引用
+        state.lastMeta = meta;
+
+        // 没有锁定目标就不动数据，只记下站点当前值
         if (!target) {
-            var probe = findValueSpan(text, 0);
-            if (probe) { state.learned = probe.current; state.lastOriginal = probe.current; }
-            return text;
+            state.learned = meta[OPTIONS.keyName];
+            return false;
         }
 
         // 关键安全校验：目标 id 必须在这份载荷的可选项里
-        var valid = collectOptionIds(text);
-        if (!valid[target]) {
-            // 官方下架了这个模型（或者本地记录已经失效）。
-            // 继续写进去会让服务端界面找不到对应项，整个选择器被隐藏。
-            // 宁可放弃锁定，也要保住控件。
+        if (!flat.ids[target]) {
             state.staleCleared++;
             clearLock();
-            var any = null;
-            for (var key in valid) { if (Object.prototype.hasOwnProperty.call(valid, key)) { any = key; break; } }
             log("锁定目标 " + target + " 已不在官方列表里，已放弃锁定");
-            if (any) { state.lastOriginal = any; }
-            return text;
+            return false;
         }
 
-        var out = "";
-        var i = 0;
-        var touches = 0;
-        var seen = null;
+        if (meta[OPTIONS.keyName] === target) { return false; }
 
-        for (var guard = 0; guard < 64; guard++) {
-            var span = findValueSpan(text, i);
-            if (!span) { break; }
+        meta[OPTIONS.keyName] = target;
+        state.patched++;
+        log("已锁定模型：" + target);
+        return true;
+    }
 
-            state.tables++;
-            if (seen === null) { seen = span.current; }
+    function rewriteText(text) {
+        if (!text || text.indexOf(OPTIONS.keyName) === -1) { return null; }
 
-            out += text.slice(i, span.start) + target;
-            i = span.end;
-            if (span.current !== target) { touches++; }
+        // 用户刚换过模型：原样放行，让站点把用户的改动做完整
+        if (state.bypassUntil && Date.now() < state.bypassUntil) { return null; }
+
+        var data;
+        try { data = JSON.parse(text); } catch (e) { state.lastError = "json:" + String(e); return null; }
+
+        var metas = collectSelectorMetadata(data);
+        if (!metas.length) { return null; }
+
+        var changed = false;
+        for (var i = 0; i < metas.length; i++) {
+            try {
+                if (patchPayload(metas[i])) { changed = true; }
+            } catch (e) { state.lastError = String(e); }
         }
+        if (!changed) { return null; }
 
-        out += text.slice(i);
-
-        if (seen !== null) {
-            state.lastOriginal = seen;
-            state.learned = seen;
-        }
-        if (touches) {
-            state.rewritten += touches;
-            log("已锁定模型：" + target + "（改写 " + touches + " 处）");
-        }
-        return out;
+        try { return JSON.stringify(data); } catch (e) { state.lastError = "stringify:" + String(e); return null; }
     }
 
     /* ---------------------- 钩住响应 ---------------------- */
@@ -255,10 +222,7 @@
 
         var url = "";
         try { url = res.url || ""; } catch (e) { /* ignore */ }
-
-        var isTarget = false;
-        try { isTarget = OPTIONS.urlRe.test(url) || OPTIONS.urlRe.test(String(res.__m365url || "")); } catch (e) { /* ignore */ }
-        if (!isTarget) { return res; }
+        if (!OPTIONS.urlRe.test(url)) { return res; }
 
         state.responses++;
 
@@ -267,13 +231,8 @@
 
         return p.then(function (text) {
             var patched;
-            try {
-                patched = rewrite(text);
-            } catch (e) {
-                state.lastError = String(e);
-                return res;
-            }
-            if (patched === text) { return res; }
+            try { patched = rewriteText(text); } catch (e) { state.lastError = String(e); return res; }
+            if (patched === null) { return res; }
 
             try {
                 var h = new Headers(res.headers);
@@ -284,10 +243,7 @@
                     statusText: res.statusText,
                     headers: h
                 });
-            } catch (e) {
-                state.lastError = String(e);
-                return res;
-            }
+            } catch (e) { state.lastError = String(e); return res; }
         }, function () { return res; });
     }
 
@@ -316,14 +272,11 @@
                 xhr.addEventListener("readystatechange", function () {
                     if (xhr.readyState !== 4) { return; }
                     try {
-                        var url = xhr.responseURL || "";
-                        if (!OPTIONS.urlRe.test(url)) { return; }
+                        if (!OPTIONS.urlRe.test(xhr.responseURL || "")) { return; }
                         if (xhr.responseType && xhr.responseType !== "text") { return; }
-                        var text = xhr.responseText;
-                        if (!text || text.indexOf(OPTIONS.keyName) === -1) { return; }
                         state.responses++;
-                        var fixed = rewrite(text);
-                        if (fixed === text) { return; }
+                        var fixed = rewriteText(xhr.responseText);
+                        if (fixed === null) { return; }
                         Object.defineProperty(xhr, "responseText", { configurable: true, get: function () { return fixed; } });
                         Object.defineProperty(xhr, "response", { configurable: true, get: function () { return fixed; } });
                     } catch (e) { state.lastError = String(e); }
@@ -335,121 +288,126 @@
         proto.send = patched;
     }
 
-    /* ---------------------- 读取站点当前的可选项 ---------------------- */
-
-    function getStore() {
-        try {
-            var router = W.__TSR_ROUTER__;
-            if (!router || !router.state) { return null; }
-            var matches = router.state.matches || [];
-            for (var i = 0; i < matches.length; i++) {
-                var ctx = matches[i] && matches[i].context;
-                if (ctx && ctx.store && typeof ctx.store.getState === "function") { return ctx.store; }
-            }
-        } catch (e) { /* ignore */ }
-        return null;
-    }
-
-    // 返回 [{id, title, short}]，顺序与菜单里的顺序一致
-    function readOptions() {
-        try {
-            var store = getStore();
-            if (!store) { return null; }
-            var s = store.getState();
-            var owners = ["bizchatAsAgentGpt", "bizchatAsAgentGptWebTab"];
-
-            for (var j = 0; j < owners.length; j++) {
-                var holder = s[owners[j]];
-                var md = holder && holder.clientPreferences && holder.clientPreferences.modelSelectorMetadata;
-                if (!md) { continue; }
-
-                var raw = md.availableModelSelectionOptions;
-                if (typeof raw === "string") { raw = JSON.parse(raw); }
-                if (!Array.isArray(raw)) { continue; }
-
-                var flat = [];
-                (function walk(arr) {
-                    for (var k = 0; k < arr.length; k++) {
-                        var item = arr[k];
-                        if (!item) { continue; }
-                        if (Array.isArray(item.itemGroup)) { walk(item.itemGroup); continue; }
-                        if (item.id) {
-                            flat.push({
-                                id: item.id,
-                                title: item.menuItemTitle || item.id,
-                                short: item.shortTitle || null
-                            });
-                        }
-                    }
-                })(raw);
-
-                if (flat.length) { return flat; }
-            }
-        } catch (e) { /* ignore */ }
-        return null;
-    }
-
-    // 载荷改写只影响「下一次」取到的那份数据；已经解析进 store 的默认值还是旧值，
-    // 而选择器组件重新挂载时会再从 store 读默认值，把模型顶回去。
-    function syncStoreDefault(id) {
-        try {
-            var store = getStore();
-            if (!store || typeof store.setState !== "function") { return false; }
-
-            var s = store.getState();
-            var owners = ["bizchatAsAgentGpt", "bizchatAsAgentGptWebTab"];
-            var patch = {};
-
-            for (var j = 0; j < owners.length; j++) {
-                var holder = s[owners[j]];
-                var md = holder && holder.clientPreferences && holder.clientPreferences.modelSelectorMetadata;
-                if (!md) { continue; }
-                if (md.defaultModelSelectionId === id) { continue; }
-
-                var cp = JSON.parse(JSON.stringify(holder.clientPreferences));
-                cp.modelSelectorMetadata.defaultModelSelectionId = id;
-
-                var next = {};
-                for (var k in holder) {
-                    if (Object.prototype.hasOwnProperty.call(holder, k)) { next[k] = holder[k]; }
-                }
-                next.clientPreferences = cp;
-                patch[owners[j]] = next;
-            }
-
-            if (!Object.keys(patch).length) { return false; }
-            store.setState(patch);
-            return true;
-        } catch (e) { state.lastError = String(e); return false; }
-    }
-
     /* ---------------------- 学习用户的选择 ---------------------- */
 
-    // 菜单项文本 = menuItemTitle + menuItemDescription，所以用前缀匹配标题。
-    // 现在的载荷里 shortTitle 可能为空，标题可能被本地化，
-    // 所以再做一层「按菜单顺序对位」的兜底。
-    function resolvePickedId(text, index, options) {
-        if (!options) { return null; }
+    // 菜单项文本 = menuItemTitle + menuItemDescription，用前缀匹配。
+    // 标题可能被本地化，所以再做一层「按菜单顺序对位」的兜底。
+    function resolvePickedId(text, index, meta) {
+        var flat = flattenOptions(meta[OPTIONS.optionsKey]);
+        var order = [];
+        for (var id in flat.ids) {
+            if (Object.prototype.hasOwnProperty.call(flat.ids, id)) { order.push(id); }
+        }
+
         var t = norm(text);
         var i;
-
-        for (i = 0; i < options.length; i++) {
-            var title = norm(options[i].title);
-            if (title && t.indexOf(title) === 0) { return options[i].id; }
+        for (i = 0; i < order.length; i++) {
+            var title = norm(flat.titles[order[i]]);
+            if (title && t.indexOf(title) === 0) { return order[i]; }
         }
-        for (i = 0; i < options.length; i++) {
-            var short = norm(options[i].short);
-            if (short && t.indexOf(short) === 0) { return options[i].id; }
-        }
-        if (typeof index === "number" && index >= 0 && index < options.length) {
-            return options[index].id;
+        if (typeof index === "number" && index >= 0 && index < order.length) {
+            return order[index];
         }
         return null;
+    }
+
+    // 载荷改写只影响「下一次」取到的那份数据，而页面里已经解析好的副本还在用旧值。
+    // 新建聊天是站内路由，不会重新请求载荷，所以必须把内存里这些副本也改掉，
+    // 否则界面会一直显示上一次锁定的模型。
+    function patchLiveCopies(id) {
+        var count = 0;
+        var seen = new WeakSet();
+
+        function walk(o, depth) {
+            if (!o || typeof o !== "object" || depth > 20) { return; }
+            if (seen.has(o)) { return; }
+            seen.add(o);
+
+            try {
+                if (typeof o[OPTIONS.keyName] === "string" && Array.isArray(o[OPTIONS.optionsKey])) {
+                    if (o[OPTIONS.keyName] !== id) {
+                        o[OPTIONS.keyName] = id;
+                        count++;
+                    }
+                }
+
+            } catch (e) { /* ignore */ }
+
+            var keys;
+            try { keys = Object.keys(o); } catch (e) { return; }
+            for (var i = 0; i < keys.length; i++) {
+                var v;
+                try { v = o[keys[i]]; } catch (e) { continue; }
+                if (v && typeof v === "object") { walk(v, depth + 1); }
+            }
+        }
+
+        function fromFiber(el) {
+            try {
+                var key = null;
+                var ks = Object.keys(el);
+                for (var i = 0; i < ks.length; i++) {
+                    if (ks[i].indexOf("__reactFiber") === 0) { key = ks[i]; break; }
+                }
+                if (!key) { return; }
+                var f = el[key];
+                var d = 0;
+                while (f && d < 60) {
+                    var h = f.memoizedState;
+                    var hk = 0;
+                    while (h && hk < 60) {
+                        try { walk(h.memoizedState, 0); } catch (e) { /* ignore */ }
+                        h = h.next; hk++;
+                    }
+                    try { walk(f.memoizedProps, 0); } catch (e) { /* ignore */ }
+                    f = f.return; d++;
+                }
+            } catch (e) { /* ignore */ }
+        }
+
+        // 从模型按钮出发能覆盖到大部分副本，但站点有时把默认值藏在别的子树里，
+        // 所以再把整棵 React 树扫一遍（有上限，避免卡顿）。
+        try {
+            var btns = document.querySelectorAll("button[aria-label]");
+            for (var i = 0; i < btns.length; i++) {
+                var al = btns[i].getAttribute("aria-label") || "";
+                if (OPTIONS.selectorRe.test(al)) { fromFiber(btns[i]); break; }
+            }
+        } catch (e) { /* ignore */ }
+
+        return count;
+    }
+
+    // 用户点完菜单后，组件会在随后几秒内重新挂载并重新读默认值。
+    // 这段时间里反复同步内存副本，保证它读到的是新 id。
+    function scheduleSweep() {
+        var rounds = 0;
+        var timer = setInterval(function () {
+            rounds++;
+            if (!state.locked || rounds > 15) { clearInterval(timer); return; }
+            try { patchLiveCopies(state.locked); } catch (e) { state.lastError = String(e); }
+        }, 400);
+    }
+
+    // 站内跳转（新建聊天 / 切换会话）也会触发重新挂载，
+    // 在点击阶段就把副本改好，挂载时读到的就是新 id。
+    function listenNavigation() {
+        try {
+            document.addEventListener("click", function (ev) {
+                if (!state.locked) { return; }
+                var t = ev && ev.target;
+                if (!t || typeof t.closest !== "function") { return; }
+                // 菜单项有自己的处理，这里只管导航
+                if (t.closest('[role="menuitemradio"]')) { return; }
+                try { patchLiveCopies(state.locked); } catch (e) { /* ignore */ }
+                scheduleSweep();
+            }, true);
+        } catch (e) { /* ignore */ }
     }
 
     // 只有「用户在菜单里点了某个模型」才算换锁定目标。
-    // 站点自己在新建聊天 / 重开会话时把选择器重置成「自动」，
-    // 那一步没有任何菜单点击，所以永远不会被误判。
+    // 站点自己在新建聊天 / 重开会话时重置选择器，那一步没有菜单点击，
+    // 所以永远不会被误判成用户的选择。
     function listenPicks() {
         try {
             document.addEventListener("click", function (ev) {
@@ -459,7 +417,6 @@
                 var item = t.closest('[role="menuitemradio"]');
                 if (!item) { return; }
 
-                // 菜单关掉之前先把文本和位置取下来
                 var text = item.innerText || item.textContent || "";
                 var list = document.querySelectorAll('[role="menuitemradio"]');
                 var index = -1;
@@ -467,18 +424,24 @@
                     if (list[i] === item) { index = i; break; }
                 }
 
-                var id = resolvePickedId(text, index, readOptions());
-                if (!id) { return; }
-
                 state.pickAt = Date.now();
                 state.bypassUntil = state.pickAt + OPTIONS.pickWindowMs;
 
-                if (id === state.locked) { return; }
+                // 从最近一次载荷里找回可选项，把点中的标题映射成 id
+                var meta = state.lastMeta;
+                if (!meta) { return; }
+                var id = resolvePickedId(text, index, meta);
+                if (!id || id === state.locked) { return; }
 
                 state.locked = id;
                 saveLock(id);
-                // store 里的旧默认值也要改，否则重新挂载时会被顶回去
-                syncStoreDefault(id);
+
+                // 让内存里已经解析好的副本跟上，否则新建聊天会回到上一个模型
+                try { patchLiveCopies(id); } catch (e) { state.lastError = String(e); }
+                // 站内跳转时组件会重新挂载并重新读一次默认值，
+                // 所以点完之后再多扫几轮，确保挂载读到的是新 id
+                scheduleSweep();
+
                 log("锁定目标跟随用户换成了 " + norm(text).slice(0, 24) + "（" + id + "）");
             }, true);
         } catch (e) { /* ignore */ }
@@ -491,13 +454,13 @@
         hookFetch();
         hookXhr();
         listenPicks();
+        listenNavigation();
 
         try {
             W.__M365ModelLock = {
-                version: "4.0.0",
+                version: "5.0.0",
                 options: OPTIONS,
                 state: state,
-                // 手动指定要锁定的模型 id
                 lock: function (id) {
                     if (!id) { return null; }
                     state.locked = String(id);
@@ -505,12 +468,8 @@
                     log("锁定目标已设为 " + state.locked + "，刷新后生效");
                     return state.locked;
                 },
-                unlock: function () {
-                    clearLock();
-                    return true;
-                },
-                current: function () { return state.locked || state.learned; },
-                options_now: function () { return readOptions(); }
+                unlock: function () { clearLock(); return true; },
+                current: function () { return state.locked || state.learned; }
             };
         } catch (e) { /* ignore */ }
 
