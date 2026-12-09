@@ -18,14 +18,8 @@
 区域受限时，站点停在 `/chat/blocked`，页面上写着「Copilot Chat 在你所在的区域不可用」。
 这个判断完全发生在客户端：服务端照常返回 200 和整份页面，是前端读完资格数据后自己关的门。
 
-资格数据放在 SSR 内联的 hydration 载荷里：
-
-```html
-<script>window.__staticRouterHydrationData = JSON.parse("...")</script>
-```
-
-所以脚本只在 `document-start` 做一件事：把这个全局改成访问器，
-等站点赋值的那一刻深挖整棵载荷，就地改写下列字段。
+资格数据放在路由器的 `loaderData` 里。脚本在 `document-start` 把承载它的全局
+改成访问器，等站点赋值的那一刻深挖整棵载荷，就地改写下列字段。
 
 | 字段 | 受限时 | 改为 |
 | --- | --- | --- |
@@ -38,15 +32,52 @@
 
 ### 载体换过几次
 
-这个载荷的挂载点历史上变过，这一点值得记下来：
+这个载荷的挂载点历史上变过三次：
 
 | 时间 | 载体 |
 | --- | --- |
 | 较早 | TanStack 的 `self.$_TSR` + `$_TSR.router` |
-| 现在 | React Router 的 `window.__staticRouterHydrationData` |
+| 2026-11 | React Router 的 `window.__staticRouterHydrationData` |
+| 2026-12 | TanStack Router 的 `window.__TSR_ROUTER__` |
 
-排查时认准「谁带着 `eligibility` 谁就是载体」；换载体时只改 `installHook()` 一处即可。
-`__M365RegionUnlock.status.lastHook` 会告诉你当前挂的是哪个（现在应为 `hydration`）。
+排查时认准「谁带着 `eligibility` 谁就是载体」。脚本同时挂多个载体
+（`CARRIERS` 数组），换载体时往里加一项即可，不用改别的。
+`__M365RegionUnlock.status.lastHook` 会告诉你这次是哪一项生效的
+（现在应为 `__TSR_ROUTER__`）。
+
+### 2026-12 那次为什么难查
+
+这次改动很隐蔽，值得记一笔：
+
+- 服务端**照样**返回 300KB 的 HTML，里面还带着完整载荷（含 `eligibility`）；
+- 但页面把它**丢掉不用了**，改成客户端再发一次 `/_serverFn/` 请求拿数据；
+- 然后新建 `__TSR_ROUTER__`，把 store 塞进 `loaderData`。
+
+所以钩 `__staticRouterHydrationData` 会一直是 `payloadSeen: 0` —— 钩子装得好好的，
+只是那个全局从头到尾没人赋值。而且：
+
+- `document.documentElement.outerHTML` 里搜不到 `isCopilotEnabledRegion`
+  （29KB DOM vs 318KB 响应体），容易误判成「载荷没了」；
+- 直接 `fetch(location.href)` 反而能搜到（那是重新请求服务端，不是页面实际用的数据）。
+
+### 光钩赋值那一刻不够
+
+站点会在之后用新的 store **整体替换** `loaderData`。实测：赋值那刻补丁打上了、
+`coreAppsContent` 变成 6 项，但界面仍然只画 2 项——因为渲染读的是替换后的新对象。
+
+所以脚本分两层补：
+
+| 机制 | 频率 | 作用 |
+| --- | --- | --- |
+| `startSweep` | 400ms，持续 15 秒 | 载荷刚到时的密集补丁 |
+| `startWatchdog` | 1500ms，常驻 | 只在导航真的缺项时才动手 |
+| `MutationObserver` | 事件驱动 | 导航被重挂时立刻再补一轮 |
+
+**常驻看门狗是必需的，不是保险。** 试过只靠「一次性窗口 + MutationObserver」：
+窗口结束时如果正好处于补好的状态，之后站点再覆盖就没有任何事件来触发补丁，
+导航会无声地退回两项。这个问题靠单次窗口解决不了，只能常驻低频盯着。
+
+把这一层关掉后实测：首屏和刷新都会间歇性只剩「搜索 / 插件」。
 
 ### 左侧导航
 
@@ -63,8 +94,9 @@
 ### 实测
 
 - 在真实受限账号上停在 `/home`，导航五项齐全，能正常收发消息。
-- 站内跳转（库、工作区）之后再整页刷新，导航依然完整。
+- 站内跳转（库、工作区）之后再整页刷新，导航依然完整（刷新后 1.5 秒内齐）。
 - 区域限制纯粹是前端门槛，服务端不拦截。
+- 与模型锁定脚本同时启用互不干扰。
 
 ---
 
@@ -208,8 +240,9 @@ __M365MathFallback.clear()        // 移除本脚本插入的公式，恢复源�
 
 失效时按顺序排查：
 
-1. `__M365RegionUnlock.status.lastHook` 应为 `hydration`、`payloadSeen` 大于 0；
-   若是 `hydration-failed`，说明这个全局已经不被站点了，去找新的载体。
+1. `__M365RegionUnlock.status.lastHook` 应为 `__TSR_ROUTER__`、`payloadSeen` 大于 0；
+   若 `payloadSeen` 一直是 0，说明钩的全局站点不再赋值了——按「谁带着 eligibility
+   谁就是载体」去找新的，加进 `CARRIERS`。若是 `hook-failed`，说明连挂都挂不上。
 2. 资格字段是否还叫 `eligibility.isCopilotEnabledRegion` / `isCopilotEligible`。
 3. 锁定脚本失效时看 `__M365ModelLock.state.responses` / `patched`：
    `responses` 为 0 说明接口路径不再是 `app-shell-action`，
