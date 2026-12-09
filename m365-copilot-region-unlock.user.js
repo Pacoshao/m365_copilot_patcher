@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M365 Copilot 区域限制解除
 // @namespace    https://github.com/Pacoshao/m365_copilot_patcher
-// @version      5.0.0
+// @version      6.0.0
 // @description  解除 Microsoft 365 Copilot 的区域限制，让聊天界面在受限地区可用（含左侧导航补全）
 // @author       Pacoshao
 // @match        https://m365.cloud.microsoft/*
@@ -18,9 +18,15 @@
  * 「Copilot Chat 在你所在的区域不可用」。这个判断完全发生在客户端：
  * 服务端照常返回 200 和完整页面，是前端读完资格数据后自己把门关上的。
  *
- * 资格数据放在 SSR 内联的 hydration 载荷里：
+ * 资格数据放在路由器的 loaderData 里。载体换过几次：
  *
- *   <script>window.__staticRouterHydrationData = JSON.parse("...")</script>
+ *   window.__staticRouterHydrationData    React Router 的内联 hydration 载荷（旧）
+ *   window.__TSR_ROUTER__                 TanStack Router 实例（2026-12 起）
+ *
+ * 2026-12 那次改动很隐蔽：服务端照样下发 300KB 的 HTML、里面还带着
+ * 完整载荷，但页面把它丢掉不用了——改成客户端再发一次 /_serverFn/ 请求
+ * 拿数据，然后新建 __TSR_ROUTER__ 并把 store 塞进 loaderData。
+ * 所以钩 __staticRouterHydrationData 会一直是 payloadSeen: 0。
  *
  * 载荷里带着判断所需的全部数据（实测）：
  *   eligibility.isCopilotEnabledRegion   区域是否开放   false
@@ -28,12 +34,11 @@
  *   appsConfig.isChatEligible            聊天入口开关
  *   coreAppsContent                      左侧导航条目（受限时只有 Search / Plugins）
  *
- * 所以在 document-start 把 window.__staticRouterHydrationData 改成访问器，
- * 等站点赋值的那一刻深挖整棵载荷，就地改写上述字段并补全导航条目。
+ * 所以在 document-start 把上面这些全局改成访问器，等站点赋值的那一刻
+ * 深挖整棵载荷，就地改写上述字段并补全导航条目。
  * 前端读到的已经是放行后的数据，blocked 页不会出现，导航也能一次渲染正确。
  *
- * 载荷载体换过几次（更早是 TanStack 的 self.$_TSR），所以这里记录一下：
- * 认准「谁带着 eligibility 谁就是载体」，换载体时改 installHook 一处即可。
+ * 认准「谁带着 eligibility 谁就是载体」，换载体时改 CARRIERS 一处即可。
  * ==================================================================
  */
 
@@ -224,39 +229,161 @@
         return changed;
     }
 
-    /* ---------------------- 唯一钩子 ---------------------- */
+    /* ---------------------- 钩子 ---------------------- */
 
-    // 站点用一句内联脚本给这个全局赋值：
-    //   window.__staticRouterHydrationData = JSON.parse("...")
-    // 改成访问器就能在赋值那一刻拦到，改写完再原样交回去。
-    function installHook() {
+    // 载荷载体换过几次，每个都要挂：
+    //   __staticRouterHydrationData  React Router 的内联 hydration 载荷（旧）
+    //   __TSR_ROUTER__               TanStack Router 实例（现在这个）
+    // 认准「谁带着 eligibility 谁就是载体」，换载体时往这里加一项即可。
+    var CARRIERS = ["__TSR_ROUTER__", "__staticRouterHydrationData"];
+
+    // 站点是先建好路由对象再赋值，赋完值可能还要补写
+    // （loaderData 是后填的），所以除了赋值那一刻，
+    // 之后几个时间点再补几次。
+    var RECHECK_MS = [0, 50, 200, 600, 1500, 3000];
+
+    function applyPayload(v, tag) {
+        state.payloadSeen++;
         try {
-            var real;
-            Object.defineProperty(W, "__staticRouterHydrationData", {
-                configurable: true,
-                enumerable: true,
-                get: function () { return real; },
-                set: function (v) {
-                    state.payloadSeen++;
-                    try {
-                        var n = patchGraph(v);
-                        if (n) { console.info(TAG, "已解除区域限制（载荷修补 " + n + " 处）"); }
-                    } catch (e) { state.lastError = String(e); }
-                    real = v;
-                }
-            });
-            state.lastHook = "hydration";
+            var n = patchGraph(v);
+            if (n) {
+                state.lastHook = tag;
+                console.info(TAG, "已解除区域限制（" + tag + "，修补 " + n + " 处）");
+            }
+            return n;
         } catch (e) {
-            state.lastHook = "hydration-failed";
             state.lastError = String(e);
+            return 0;
         }
+    }
+
+    function installHook() {
+        var installed = [];
+
+        for (var i = 0; i < CARRIERS.length; i++) {
+            (function (name) {
+                var real;
+                try {
+                    Object.defineProperty(W, name, {
+                        configurable: true,
+                        enumerable: true,
+                        get: function () { return real; },
+                        set: function (v) {
+                            real = v;
+                            applyPayload(v, name);
+                            // loaderData 可能在赋值之后才补上，多补几次
+                            for (var j = 0; j < RECHECK_MS.length; j++) {
+                                setTimeout(function () {
+                                    try { applyPayload(real, name); } catch (e) { /* ignore */ }
+                                }, RECHECK_MS[j]);
+                            }
+                        }
+                    });
+                    installed.push(name);
+                } catch (e) {
+                    state.lastError = "无法挂载 " + name + "：" + String(e);
+                }
+            })(CARRIERS[i]);
+        }
+
+        state.lastHook = installed.length ? ("hooked:" + installed.join("+")) : "hook-failed";
     }
 
     installHook();
 
+    /* ---------------------- 持续复检 ---------------------- */
+
+    // 只在赋值那一刻修补是不够的：站点会在之后用新的 store 整体替换
+    // loaderData（刷新后尤其明显——补丁明明打上了，界面还是只有搜索/插件）。
+    // 所以再挂一个复检：定时回头看一次，直到导航真的渲染出来为止。
+    var sweepTimer = null;
+    var sweepStart = 0;
+    var watchdogTimer = null;
+
+    function sweep() {
+        var carriers = [];
+        for (var i = 0; i < CARRIERS.length; i++) {
+            try {
+                var v = W[CARRIERS[i]];
+                if (v && typeof v === "object") { carriers.push(v); }
+            } catch (e) { /* ignore */ }
+        }
+        for (var j = 0; j < carriers.length; j++) {
+            try { patchGraph(carriers[j]); } catch (e) { state.lastError = String(e); }
+        }
+        return navRendered();
+    }
+
+    // 导航是否已经把该有的项都画出来了
+    function navRendered() {
+        try {
+            var anchors = document.querySelectorAll('a[href^="/"]');
+            var paths = {};
+            for (var i = 0; i < anchors.length; i++) {
+                var h = anchors[i].getAttribute("href") || "";
+                paths[h.split("?")[0]] = true;
+            }
+            var need = 0, have = 0;
+            for (var k = 0; k < OPTIONS.navItems.length; k++) {
+                need++;
+                if (paths[OPTIONS.navItems[k].path]) { have++; }
+            }
+            return need > 0 && have >= need;
+        } catch (e) { return false; }
+    }
+
+    // 高频窗口：载荷刚到位时连续补几次
+    function startSweep() {
+        if (sweepTimer) { return; }
+        sweepStart = Date.now();
+        sweepTimer = setInterval(function () {
+            sweep();
+            var elapsed = Date.now() - sweepStart;
+            if (elapsed > 15000) {
+                clearInterval(sweepTimer);
+                sweepTimer = null;
+            }
+        }, 400);
+    }
+
+    // 常驻看门狗：站点可能在任何时候拿新 store 覆盖一次再重画，
+    // 单靠「一次性窗口 + MutationObserver」会漏——窗口结束时若正好
+    // 处于补好的状态，之后被覆盖就没有任何事件再来触发补丁。
+    // 这里低频盯着，只有导航真的缺项时才动手。
+    function startWatchdog() {
+        if (watchdogTimer) { return; }
+        watchdogTimer = setInterval(function () {
+            if (!state.engaged) { return; }
+            if (navRendered()) { return; }
+            sweep();
+        }, 1500);
+    }
+
+    // 站点重新挂载导航时（站内跳转、新开聊天）再扫一轮
+    try {
+        var mo = new MutationObserver(function () {
+            if (!navRendered()) { startSweep(); }
+        });
+        if (document.documentElement) {
+            mo.observe(document.documentElement, { childList: true, subtree: true });
+        } else {
+            document.addEventListener("DOMContentLoaded", function () {
+                mo.observe(document.documentElement, { childList: true, subtree: true });
+            });
+        }
+    } catch (e) { /* ignore */ }
+
+    // 载荷赋值后就开始盯着
+    var origApply = applyPayload;
+    applyPayload = function (v, tag) {
+        var n = origApply(v, tag);
+        if (state.engaged) { startSweep(); startWatchdog(); }
+        return n;
+    };
+
     try {
         W.__M365RegionUnlock = {
-            version: "5.0.0",
+            version: "6.0.0",
             options: OPTIONS,
             status: state,
             patchPayload: function (o) { return patchGraph(o); }
